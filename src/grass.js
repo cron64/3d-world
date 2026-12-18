@@ -6,6 +6,7 @@ import {
   cross, normalize, Discard, If, instancedBufferAttribute, int, select, vec2, fwidth,
 } from 'three/tsl';
 import { riverField } from './planet.js';
+import { furLight } from './lighting.js';
 
 export const MAX_LAYERS = 48;
 
@@ -118,9 +119,20 @@ function makeGrassMaterial({ base = false } = {}) {
 
   const h = varying(hVertex);
 
+  // nodos compartidos por color y emisión
+  const nF = normalLocal.normalize();
+  const fieldF = riverField(nF);
+  const hueVar = fieldF.z;
+  const tip = mix(P.tipColor, P.tipColor.mul(vec3(1.12, 1.04, 0.55)), hueVar.mul(0.55));
+  const root = mix(P.rootColor, P.rootColor.mul(vec3(0.8, 1.05, 0.9)), hueVar);
+  const albedo = mix(root, tip, pow(h, 0.8));
+  // AO por altura de shell (raíces oscuras) + orilla
+  const ao = mix(0.32, 1.0, pow(h, 0.7)).mul(smoothstep(-0.01, 0.06, fieldF.x).mul(0.25).add(0.75));
+  const shaded = albedo.mul(ao);
+
   mat.colorNode = Fn(() => {
-    const n = normalLocal.normalize();
-    const field = riverField(n);
+    const n = nF;
+    const field = fieldF;
     const sdf = field.x;
     // capas altas se retiran del río => hombro de orilla redondeado.
     // Corte SUAVE (no Discard duro): con fwidth + alphaToCoverage el borde de cada capa queda
@@ -131,14 +143,10 @@ function makeGrassMaterial({ base = false } = {}) {
     const strands = base ? float(1) : strandCoverage(n, h, P.density, field.y);
     const cov = strands.mul(bank);
     If(cov.lessThan(0.02), () => { Discard(); });
-    const hueVar = field.z;
-    const tip = mix(P.tipColor, P.tipColor.mul(vec3(1.12, 1.04, 0.55)), hueVar.mul(0.55));
-    const root = mix(P.rootColor, P.rootColor.mul(vec3(0.8, 1.05, 0.9)), hueVar);
-    const c = mix(root, tip, pow(h, 0.8));
-    // AO falso: oscurecer capas inferiores y la orilla
-    const ao = mix(0.5, 1.0, h).mul(smoothstep(-0.01, 0.06, sdf).mul(0.25).add(0.75));
-    return vec4(c.mul(ao), cov);
+    return vec4(shaded, cov);
   })();
+  // wrap lighting + translucidez lima en las puntas
+  mat.emissiveNode = furLight(shaded, h);
 
   return mat;
 }
@@ -243,8 +251,13 @@ export function createFurBlobs(blobs, { layers = 14, heightRel = 0.2, worldDensi
     const hueVar = n.y.mul(0.5).add(0.5);
     const tipC = mix(tint, tint.mul(vec3(1.1, 1.05, 0.6)), hueVar.mul(0.5)).mul(vData.xyz);
     const c = mix(rootC.mul(vData.xyz), tipC, pow(h, 0.7));
-    return vec4(c.mul(mix(0.45, 1.0, h)), cov);
+    return vec4(c.mul(mix(0.38, 1.0, h)), cov);
   })();
+  {
+    const tipC = mix(tint, tint.mul(vec3(1.1, 1.05, 0.6)), normalLocal.normalize().y.mul(0.25).add(0.25)).mul(vData.xyz);
+    const c = mix(rootC.mul(vData.xyz), tipC, pow(h, 0.7)).mul(mix(0.38, 1.0, h));
+    mat.emissiveNode = furLight(c, h).mul(0.8);
+  }
   mat.alphaToCoverage = true;
 
   shells.material = mat;

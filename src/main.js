@@ -1,6 +1,7 @@
 // main.js — renderer WebGPU (fallback WebGL2), cámara, luces, post-proceso y GUI.
 import * as THREE from 'three/webgpu';
-import { pass } from 'three/tsl';
+import { pass, mrt, output, normalView, screenUV, mix, vec3, vec4, float, saturation, renderOutput, uniform } from 'three/tsl';
+import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import GUI from 'lil-gui';
@@ -12,6 +13,7 @@ import { createTree } from './tree.js';
 import { createBushes, createSprouts, createFlowers, resetOccupied } from './flora.js';
 import { createRocks, createBoat, ROCK_SPOTS } from './props.js';
 import { setupSky, createClouds, createEnvScene, skyParams, cloudParams } from './sky.js';
+import { lightParams, LIGHT_DEFAULTS as LD, tintShadows } from './lighting.js';
 
 const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || Math.min(innerWidth, innerHeight) < 600;
 const forceWebGL = new URLSearchParams(location.search).has('webgl');
@@ -20,8 +22,8 @@ const forceWebGL = new URLSearchParams(location.search).has('webgl');
 const renderer = new THREE.WebGPURenderer({ antialias: true, forceWebGL });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 renderer.setSize(innerWidth, innerHeight);
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.1;
+renderer.toneMapping = THREE.NeutralToneMapping; // high-key, sin desaturar los colores vivos
+renderer.toneMappingExposure = LD.exposure;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap; // PCFSoft se unificó en PCF (+ radius) en WebGPURenderer
@@ -52,24 +54,30 @@ controls.target.set(0, 0.1, 0);
 // environment para los reflejos del agua (cielo azul con sol, vía PMREM)
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(createEnvScene(), 0.02).texture;
-scene.environmentIntensity = 0.5;
+scene.environmentIntensity = LD.envIntensity;
 
-// ---------- luces (pegadas a la cámara para mantener el look de la ilustración al orbitar) ----------
-const hemi = new THREE.HemisphereLight('#bfe6ff', '#6fae3a', 1.2);
+// ---------- luces: día soleado estilo Pixar (pegadas a la cámara para mantener el look al orbitar) ----------
+const hemi = new THREE.HemisphereLight(LD.hemiSky, LD.hemiGround, LD.hemiIntensity); // GI falso
 scene.add(hemi);
 
-const sun = new THREE.DirectionalLight('#fff4e0', 2.5);
-sun.position.set(-3.2, 4.2, 1.2); // arriba-izquierda, relativo a la cámara
+const sun = new THREE.DirectionalLight(LD.sunColor, LD.sunIntensity);
+sun.position.set(-3.0, 4.2, 2.6); // arriba-izquierda-frente, relativo a la cámara
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.radius = 5;
+sun.shadow.radius = LD.shadowRadius; // sombras muy suaves
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.01;
 Object.assign(sun.shadow.camera, { left: -1.6, right: 1.6, top: 1.6, bottom: -1.6, near: 1, far: 12 });
 camera.add(sun);
 scene.add(sun.target); // apunta al origen del mundo (centro del planeta)
 
-const rim = new THREE.DirectionalLight('#9fd4ff', 1.6);
+// relleno frío desde abajo-derecha (sin sombras)
+const fill = new THREE.DirectionalLight(LD.fillColor, LD.fillIntensity);
+fill.position.set(3.5, -2.6, 2.2);
+camera.add(fill);
+scene.add(fill.target);
+
+const rim = new THREE.DirectionalLight(LD.rimColor, LD.rimIntensity);
 rim.position.set(1.5, 1.2, -6); // desde atrás, para separar el planeta del fondo
 camera.add(rim);
 scene.add(rim.target);
@@ -104,6 +112,7 @@ function buildWorldContent() {
   createBushes(worldContent, rockBushDirs);
   createSprouts(worldContent);
   createFlowers(worldContent, 60);
+  tintShadows(worldContent);
 }
 function disposeWorldContent() {
   if (!worldContent) return;
@@ -138,13 +147,26 @@ async function setWorldSeed(seed) {
 }
 const boat = createBoat(planet);
 const clouds = createClouds(scene, 40);
+tintShadows(planet); // sombras verde-azuladas en vez de grises
 
 // ---------- post-proceso ----------
+// color + normales (MRT) en un solo pase → GTAO → bloom suave → tone mapping → saturación
 const pipeline = new THREE.RenderPipeline(renderer);
 const scenePass = pass(scene, camera);
+scenePass.setMRT(mrt({ output, normal: normalView }));
 const sceneColor = scenePass.getTextureNode('output');
-const bloomPass = bloom(sceneColor, 0.15, 0.4, 0.85);
-pipeline.outputNode = sceneColor.add(bloomPass);
+const aoPass = ao(scenePass.getTextureNode('depth'), scenePass.getTextureNode('normal'), camera);
+aoPass.resolutionScale = 0.5;
+aoPass.radius.value = 0.12;
+aoPass.samples.value = 12;
+const aoValue = aoPass.getTextureNode().sample(screenUV).r;
+// la oclusión tiende al tinte verde-azul (nunca gris) y se puede atenuar
+const aoTerm = mix(lightParams.aoTint, vec3(1), mix(float(1), aoValue, lightParams.aoIntensity));
+const lit = vec4(sceneColor.rgb.mul(aoTerm), sceneColor.a);
+const bloomPass = bloom(lit, LD.bloomStrength, 0.4, LD.bloomThreshold);
+const grade = { saturation: uniform(LD.saturation) };
+pipeline.outputColorTransform = false;
+pipeline.outputNode = saturation(renderOutput(lit.add(bloomPass)), grade.saturation);
 
 // ---------- GUI ----------
 const gui = new GUI({ title: 'Island World' });
@@ -182,8 +204,8 @@ const settings = {
   skyTop: '#' + skyParams.top.value.getHexString(),
   skyBottom: '#' + skyParams.bottom.value.getHexString(),
   rotate: controls.autoRotateSpeed,
-  bloom: 0.15,
-  threshold: 0.85,
+  bloom: LD.bloomStrength,
+  threshold: LD.bloomThreshold,
   exposure: renderer.toneMappingExposure,
 };
 const fG = gui.addFolder('Pasto');
@@ -204,6 +226,45 @@ fS.add(settings, 'rotate', 0, 3, 0.01).name('rotación').onChange((v) => (contro
 fS.add(settings, 'bloom', 0, 1.5, 0.01).name('bloom').onChange((v) => (bloomPass.strength.value = v));
 fS.add(settings, 'threshold', 0, 2, 0.01).name('umbral bloom').onChange((v) => (bloomPass.threshold.value = v));
 fS.add(settings, 'exposure', 0.3, 2.5, 0.01).name('exposición').onChange((v) => (renderer.toneMappingExposure = v));
+// ---------- Iluminación ----------
+const lightSettings = {
+  sunColor: LD.sunColor, sunIntensity: LD.sunIntensity, shadowRadius: LD.shadowRadius,
+  hemiIntensity: LD.hemiIntensity, fillIntensity: LD.fillIntensity, rimIntensity: LD.rimIntensity,
+  envIntensity: LD.envIntensity, saturation: LD.saturation,
+  shadowTint: '#' + lightParams.shadowTint.value.getHexString(),
+  aoTint: '#' + lightParams.aoTint.value.getHexString(),
+  translucencyColor: '#' + lightParams.translucencyColor.value.getHexString(),
+};
+const applyLight = () => {
+  const L = lightSettings;
+  sun.color.set(L.sunColor); sun.intensity = L.sunIntensity; sun.shadow.radius = L.shadowRadius;
+  hemi.intensity = L.hemiIntensity; fill.intensity = L.fillIntensity; rim.intensity = L.rimIntensity;
+  scene.environmentIntensity = L.envIntensity;
+  grade.saturation.value = L.saturation;
+  lightParams.shadowTint.value.set(L.shadowTint);
+  lightParams.aoTint.value.set(L.aoTint);
+  lightParams.translucencyColor.value.set(L.translucencyColor);
+  lightParams.sunRadiance.value.set(sun.color.r, sun.color.g, sun.color.b).multiplyScalar(sun.intensity);
+};
+applyLight();
+const fL = gui.addFolder('Iluminación');
+fL.addColor(lightSettings, 'sunColor').name('color del sol').onChange(applyLight);
+fL.add(lightSettings, 'sunIntensity', 0, 6, 0.01).name('intensidad del sol').onChange(applyLight);
+fL.add(lightSettings, 'shadowRadius', 0, 16, 0.1).name('suavidad de sombra').onChange(applyLight);
+fL.addColor(lightSettings, 'shadowTint').name('tinte de sombra').onChange(applyLight);
+fL.add(lightSettings, 'hemiIntensity', 0, 3, 0.01).name('GI falso (hemisferio)').onChange(applyLight);
+fL.add(lightSettings, 'fillIntensity', 0, 3, 0.01).name('relleno frío').onChange(applyLight);
+fL.add(lightSettings, 'rimIntensity', 0, 4, 0.01).name('luz de contorno').onChange(applyLight);
+fL.add(lightSettings, 'envIntensity', 0, 2, 0.01).name('environment').onChange(applyLight);
+fL.add(lightParams.aoIntensity, 'value', 0, 1, 0.01).name('GTAO intensidad');
+fL.add(aoPass.radius, 'value', 0.02, 0.5, 0.005).name('GTAO radio');
+fL.addColor(lightSettings, 'aoTint').name('GTAO tinte').onChange(applyLight);
+fL.add(lightParams.wrap, 'value', 0, 1.5, 0.01).name('pasto: wrap lighting');
+fL.add(lightParams.translucency, 'value', 0, 1.5, 0.01).name('pasto: translucidez');
+fL.addColor(lightSettings, 'translucencyColor').name('pasto: color translúcido').onChange(applyLight);
+fL.add(lightSettings, 'saturation', 0, 2, 0.01).name('saturación (grading)').onChange(applyLight);
+fL.close();
+
 // ---------- Agua ----------
 const WATER_KEYS = {
   'Color y profundidad': [
@@ -408,6 +469,7 @@ function updateSunDir() {
   sun.getWorldPosition(_sunW);
   sun.target.getWorldPosition(_tgtW);
   waterParams.sunDirView.value.copy(_sunW.sub(_tgtW).normalize()).transformDirection(camera.matrixWorldInverse);
+  lightParams.sunDirView.value.copy(waterParams.sunDirView.value);
 }
 
 // ---------- loop ----------
@@ -434,4 +496,4 @@ addEventListener('resize', () => {
 });
 
 // acceso para depuración
-Object.assign(window, { THREE, renderer, scene, camera, controls, planet, waterParams, cloudParams, water, setWorldSeed, world });
+Object.assign(window, { THREE, renderer, scene, camera, controls, planet, waterParams, cloudParams, water, setWorldSeed, world, lightParams, aoPass, sun, fill, rim, hemi });

@@ -25,10 +25,11 @@ export function createEnvScene() {
   const env = new THREE.Scene();
   const mat = new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide });
   const d = positionWorldDirection;
-  const sky = mix(color('#bfe6ff'), color('#2a8fe8'), smoothstep(0.0, 0.6, d.y));
-  const ground = mix(color('#bfe6ff'), color('#5c9e35'), smoothstep(0.0, 0.35, d.y.negate()));
+  // degradado azul (arriba) → cian claro (horizonte) → verde (abajo): GI falso high-key
+  const sky = mix(color('#d4f3ff'), color('#5fbcf5'), smoothstep(0.0, 0.6, d.y));
+  const ground = mix(color('#c4ecd8'), color('#86c95a'), smoothstep(0.0, 0.35, d.y.negate()));
   const sunDir = new THREE.Vector3(-0.55, 0.75, 0.35).normalize();
-  const sun = pow(saturate(d.dot(sunDir)), 64.0).mul(6.0);
+  const sun = pow(saturate(d.dot(sunDir)), 64.0).mul(3.0);
   mat.colorNode = mix(ground, sky, smoothstep(-0.05, 0.02, d.y)).add(sun);
   env.add(new THREE.Mesh(new THREE.SphereGeometry(10, 64, 32), mat));
   return env;
