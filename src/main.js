@@ -7,7 +7,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import GUI from 'lil-gui';
 
 import { createPlanet, bakeRiverField, generateWorld, world, DEFAULT_SEED } from './planet.js';
-import { createGrass, grassParams, cursorParams, MAX_LAYERS } from './grass.js';
+import { createGrass, grassParams, cursorParams, waveParams, MAX_LAYERS } from './grass.js';
 import { createWater, waterParams } from './water.js';
 import { createTree } from './tree.js';
 import { createBushes, createSprouts, createFlowers, resetOccupied } from './flora.js';
@@ -45,7 +45,7 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.06;
 controls.autoRotate = true;
-controls.autoRotateSpeed = 0.4;
+controls.autoRotateSpeed = 0.12; // giro lento del mundo
 controls.minDistance = 2.8;
 controls.maxDistance = 7;
 controls.enablePan = false;
@@ -219,10 +219,14 @@ fG.addColor(settings, 'fur').name('copas/arbustos').onChange((v) => grassParams.
 fG.add(grassParams.lod, 'value', 0, 1, 0.01).name('suavizado (anti-ruido)');
 fG.add(cursorParams.push, 'value', 0, 3, 0.01).name('reacción al cursor');
 fG.add(cursorParams.radius, 'value', 0.05, 0.5, 0.01).name('radio del cursor');
+fG.add(waveParams.strength, 'value', 0, 3, 0.01).name('onda de viento (clic)');
+fG.add(waveParams.speed, 'value', 0.2, 4, 0.01).name('velocidad de la onda');
+fG.add(waveParams.width, 'value', 0.05, 0.6, 0.005).name('ancho de la onda');
+fG.add(waveParams.decay, 'value', 0, 2, 0.01).name('desvanecimiento');
 const fS = gui.addFolder('Escena');
 fS.addColor(settings, 'skyTop').name('cielo arriba').onChange((v) => skyParams.top.value.set(v));
 fS.addColor(settings, 'skyBottom').name('cielo abajo').onChange((v) => skyParams.bottom.value.set(v));
-fS.add(settings, 'rotate', 0, 3, 0.01).name('rotación').onChange((v) => (controls.autoRotateSpeed = v));
+fS.add(settings, 'rotate', 0, 1, 0.005).name('rotación del mundo').onChange((v) => (controls.autoRotateSpeed = v));
 fS.add(settings, 'bloom', 0, 1.5, 0.01).name('bloom').onChange((v) => (bloomPass.strength.value = v));
 fS.add(settings, 'threshold', 0, 2, 0.01).name('umbral bloom').onChange((v) => (bloomPass.threshold.value = v));
 fS.add(settings, 'exposure', 0.3, 2.5, 0.01).name('exposición').onChange((v) => (renderer.toneMappingExposure = v));
@@ -393,7 +397,7 @@ cloudCtrls.push(
   fC.add(cloudSettings, 'size', 0.4, 2.5, 0.01).name('tamaño nubes').onChange(applyClouds),
   fC.add(cloudSettings, 'flatten', 0.3, 1.2, 0.01).name('aplanado').onChange(applyClouds),
   fC.add(cloudSettings, 'evolve', 0, 0.3, 0.001).name('animación del ruido').onChange(applyClouds),
-  fC.add(cloudSettings, 'drift', 0, 0.1, 0.001).name('deriva').onChange(applyClouds),
+  fC.add(cloudSettings, 'drift', 0, 0.02, 0.0002).name('rotación de nubes').onChange(applyClouds),
 );
 Object.assign(cloudSettings, CLOUD_PRESETS['Esponjosas (referencia)']);
 applyClouds();
@@ -433,6 +437,32 @@ renderer.domElement.addEventListener('pointermove', (e) => {
   pointer.inside = true;
 });
 renderer.domElement.addEventListener('pointerleave', () => { pointer.inside = false; });
+
+/** Punto del planeta bajo unas coordenadas NDC (dirección local unitaria) o null. */
+function pickPlanetDir(ndc) {
+  _ray.origin.setFromMatrixPosition(camera.matrixWorld);
+  _ray.direction.set(ndc.x, ndc.y, 0.5).unproject(camera).sub(_ray.origin).normalize();
+  planet.getWorldPosition(_center);
+  const sphere = new THREE.Sphere(_center, 1 + grassParams.height.value * 0.6);
+  if (!_ray.intersectSphere(sphere, _hit)) return null;
+  _invPlanet.copy(planet.matrixWorld).invert();
+  return _hit.applyMatrix4(_invPlanet).normalize().clone();
+}
+
+// ---------- clic → onda de viento que recorre todo el pasto ----------
+// Sólo cuenta como clic si no hubo arrastre (arrastrar sigue orbitando la cámara).
+const press = { x: 0, y: 0, t: 0 };
+let waveSlot = 0;
+renderer.domElement.addEventListener('pointerdown', (e) => { press.x = e.clientX; press.y = e.clientY; press.t = performance.now(); });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6 || performance.now() - press.t > 450) return;
+  const dir = pickPlanetDir(new THREE.Vector2((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1));
+  if (!dir) return;
+  const slot = waveParams.slots[waveSlot];
+  waveSlot = (waveSlot + 1) % waveParams.slots.length;
+  slot.dir.value.copy(dir);
+  slot.start.value = waveParams.clock.value;
+});
 
 function updateCursor(dt) {
   let target = 0;
@@ -480,6 +510,7 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(timer.getDelta(), 0.1);
   const t = timer.getElapsed();
   controls.update(dt);
+  waveParams.clock.value = t;
   updateCursor(dt);
   updateSunDir();
   boat.update(t);
@@ -496,4 +527,4 @@ addEventListener('resize', () => {
 });
 
 // acceso para depuración
-Object.assign(window, { THREE, renderer, scene, camera, controls, planet, waterParams, cloudParams, water, setWorldSeed, world, lightParams, aoPass, sun, fill, rim, hemi });
+Object.assign(window, { THREE, renderer, scene, camera, controls, planet, waterParams, cloudParams, water, setWorldSeed, world, waveParams, pickPlanetDir, lightParams, aoPass, sun, fill, rim, hemi });

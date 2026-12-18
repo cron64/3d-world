@@ -46,7 +46,7 @@ export const cloudParams = {
   evolve: uniform(0.03),         // velocidad con la que el ruido cambia en el tiempo
   lightColor: uniform(color('#ffffff')),
   shadowColor: uniform(color('#b9d3ee')),
-  drift: 0.012,                  // velocidad de giro del anillo de nubes (rad/s)
+  drift: 0.004,                  // velocidad de giro del anillo de nubes (rad/s)
 };
 
 export function createClouds(scene, count = 14) {

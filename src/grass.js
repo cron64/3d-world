@@ -3,7 +3,7 @@ import * as THREE from 'three/webgpu';
 import {
   Fn, uniform, float, vec3, vec4, color, mix, smoothstep, floor, fract, sin, pow, max,
   normalLocal, positionLocal, instanceIndex, varying, time, mx_noise_float, mx_cell_noise_float,
-  cross, normalize, Discard, If, instancedBufferAttribute, int, select, vec2, fwidth,
+  cross, normalize, Discard, If, instancedBufferAttribute, int, select, vec2, fwidth, mx_noise_vec3, acos, exp,
 } from 'three/tsl';
 import { riverField } from './planet.js';
 import { furLight } from './lighting.js';
@@ -50,6 +50,46 @@ const cursorOffset = (n, h, scale = float(1)) => {
   return tangentPush.add(drag).add(flatten).mul(scale);
 };
 
+/**
+ * Ondas de viento lanzadas con un clic: un frente que sale del punto y recorre todo el planeta
+ * (distancia angular), doblando las hebras hacia fuera. Hasta WAVE_SLOTS ondas simultáneas.
+ */
+export const WAVE_SLOTS = 4;
+export const waveParams = {
+  clock: uniform(0),            // reloj propio (segundos), lo avanza main.js
+  strength: uniform(1.6),       // fuerza (GUI)
+  speed: uniform(1.2),          // radianes/s: ~2.6 s en llegar al otro lado del planeta
+  width: uniform(0.22),         // ancho del frente (radianes)
+  decay: uniform(0.45),         // cuánto se apaga con el tiempo
+  slots: Array.from({ length: WAVE_SLOTS }, () => ({
+    dir: uniform(new THREE.Vector3(0, 1, 0)),
+    start: uniform(-1000),
+  })),
+};
+
+/** Campo de las ondas en la dirección n: { off: empuje tangente (vec3), pulse: intensidad 0..~1 }. */
+const waveField = (n) => {
+  const W = waveParams;
+  let off = vec3(0);
+  let pulse = float(0);
+  for (const s of W.slots) {
+    const age = W.clock.sub(s.start);
+    const cosA = n.dot(s.dir).clamp(-1, 1);
+    const ang = acos(cosA);
+    // posición relativa al frente: >0 delante (aún no llega), <0 detrás
+    const x = ang.sub(age.mul(W.speed)).div(W.width);
+    // el frente empuja hacia fuera y detrás queda un pequeño rebote
+    const front = exp(x.mul(x).negate());
+    const rebound = exp(x.add(1.6).pow(2).negate()).mul(-0.35);
+    const life = exp(age.mul(W.decay).negate()).mul(smoothstep(0.0, 0.08, age));
+    const k = front.add(rebound).mul(life).mul(W.strength);
+    const away = normalize(n.sub(s.dir.mul(cosA)).add(vec3(1e-4)));
+    off = off.add(away.mul(k));
+    pulse = pulse.add(front.mul(life).mul(W.strength));
+  }
+  return { off, pulse };
+};
+
 // --- piezas TSL compartidas ---
 
 /**
@@ -59,7 +99,12 @@ const cursorOffset = (n, h, scale = float(1)) => {
  *   la cobertura media esperada en esa altura → sin ruido/moiré. Con alphaToCoverage + MSAA
  *   la cobertura se convierte en máscara de muestras (sin ordenar transparencias).
  */
-const strandCoverage = Fn(([p, h, density, clump]) => {
+/** Hash barato vec2 → vec4 (aleatorios independientes por celda). */
+const hash4 = (c, f) => fract(sin(vec4(
+  c.dot(vec2(127.1, 311.7)), c.dot(vec2(269.5, 183.3)), c.dot(vec2(419.2, 371.9)), c.dot(vec2(91.7, 233.1)),
+).add(f.mul(17.13))).mul(43758.5453));
+
+const strandCoverage = Fn(([p, h, density, clump, warp]) => {
   const lodBias = grassParams.lod;
   // proyección "cube-sphere": celdas 2D estables sobre la cara dominante del cubo (sin anillos de moiré)
   const a = p.abs();
@@ -67,25 +112,36 @@ const strandCoverage = Fn(([p, h, density, clump]) => {
   const onY = a.y.greaterThanEqual(a.z);
   const uv = select(onX, p.yz.div(a.x), select(onY, p.xz.div(a.y), p.xy.div(a.z)));
   const face = select(onX, p.x.sign().add(1), select(onY, p.y.sign().add(5), p.z.sign().add(9)));
-  const q = uv.mul(density.mul(0.82));
-  const cell = floor(q);
-  const f = fract(q).sub(0.5);
-  // un solo hash por celda (altura + jitter derivados)
-  const rnd = mx_cell_noise_float(vec3(cell, face.mul(57.0)));
-  const jitter = fract(vec2(rnd.mul(13.37), rnd.mul(71.71))).sub(0.5).mul(0.5);
-  const strandH = mix(0.35, 1.0, fract(rnd.mul(3.17))).mul(mix(0.75, 1.15, clump));
-  const d = f.sub(jitter).length();
-  // la hebra se adelgaza hacia la punta (radio 0 por encima de su altura)
-  const radius = float(0.6).mul(float(1.0).sub(h.div(strandH)).max(0.0).pow(0.7));
+  // warp de baja frecuencia: las filas de la rejilla se ondulan (ya no se ven líneas rectas)
+  const q = uv.mul(density.mul(0.82)).add(warp);
   // tamaño de la celda en pantalla (celdas por píxel)
   const footprint = max(fwidth(q.x), fwidth(q.y));
   const aa = footprint.mul(0.5).clamp(0.02, 0.45);
-  const sharp = smoothstep(radius.sub(aa), radius.add(aa), d).oneMinus().mul(select(radius.greaterThan(0.0), float(1), float(0)));
+  // cada hebra tiene posición casi libre dentro de su celda (±0.45), grosor, altura e inclinación propios.
+  // Como pueden salirse de su celda, se revisan las 4 celdas alrededor del fragmento.
+  const lod = smoothstep(0.9, 2.4, footprint).mul(lodBias);
+  const base = floor(q.sub(0.5));
+  const lean = h.pow(1.5).mul(0.9);
+  const sharp = float(0).toVar();
+  // lejos / en ángulo rasante (lod≈1) sólo se usa la cobertura media: se salta el detalle
+  If(lod.lessThan(0.98), () => {
+    for (const [ox, oy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const c = base.add(vec2(ox, oy));
+      const r = hash4(c, face);
+      const tilt = vec2(fract(r.w.mul(7.31)), fract(r.w.mul(13.7))).sub(0.5);
+      const center = c.add(0.5).add(r.xy.sub(0.5).mul(0.9)).add(tilt.mul(lean));
+      const strandH = mix(0.3, 1.0, r.z).mul(mix(0.75, 1.15, clump));
+      const thick = mix(0.32, 0.58, fract(r.w.mul(3.17)));
+      const radius = thick.mul(float(1.0).sub(h.div(strandH)).max(0.0).pow(0.7));
+      const d = q.sub(center).length();
+      const s = smoothstep(radius.sub(aa), radius.add(aa), d).oneMinus().mul(select(radius.greaterThan(0.0), float(1), float(0)));
+      sharp.assign(max(sharp, s));
+    }
+  });
   // cobertura media esperada a esta altura (todas las hebras promediadas)
   // con variación por mechones (celdas 5× más grandes) para no perder textura al promediar
   const tuft = mx_cell_noise_float(vec3(floor(q.div(5.0)), face.mul(91.0)));
-  const expected = pow(float(1).sub(h.div(mix(0.7, 1.1, tuft))).max(0.0), 1.6).mul(mix(0.75, 1.05, clump));
-  const lod = smoothstep(0.9, 2.4, footprint).mul(lodBias);
+  const expected = pow(float(1).sub(h.div(mix(0.7, 1.1, tuft))).max(0.0), 1.6).mul(mix(0.8, 1.1, clump));
   return mix(sharp, expected, lod);
 });
 
@@ -114,10 +170,17 @@ function makeGrassMaterial({ base = false } = {}) {
     const slump = smoothstep(0.0, 0.07, sdf).oneMinus().mul(0.024);
     const r = float(1).add(hVertex.mul(P.height)).sub(slump.mul(float(1).sub(hVertex.mul(0.4))));
     const p = n.mul(r);
-    return base ? p : p.add(windOffset(n, hVertex, P.wind.mul(0.012))).add(cursorOffset(n, hVertex));
+    if (base) return p;
+    const wv = waveField(n);
+    const gust = wv.off.mul(hVertex.mul(hVertex).mul(0.11)).add(n.mul(wv.pulse.mul(hVertex).mul(-0.034)));
+    return p.add(windOffset(n, hVertex, P.wind.mul(0.012))).add(cursorOffset(n, hVertex)).add(gust);
   })();
+  // brillo de la onda (las hebras dobladas muestran su cara clara): calculado por vértice
+  const gustGlow = base ? float(0) : varying(waveField(normalLocal).pulse.mul(hVertex));
 
   const h = varying(hVertex);
+  // ondulación de la rejilla (en unidades de celda), calculada por vértice: es de baja frecuencia
+  const warpV = varying(mx_noise_vec3(normalLocal.mul(6.0)).xy.mul(2.2).add(mx_noise_vec3(normalLocal.mul(17.0).add(3.1)).xy.mul(0.8)));
 
   // nodos compartidos por color y emisión
   const nF = normalLocal.normalize();
@@ -140,13 +203,13 @@ function makeGrassMaterial({ base = false } = {}) {
     const edgeT = h.mul(0.028);
     const aaE = fwidth(sdf).mul(1.5).max(0.0004);
     const bank = smoothstep(edgeT.sub(aaE), edgeT.add(aaE).add(base ? 0.0 : 0.008), sdf);
-    const strands = base ? float(1) : strandCoverage(n, h, P.density, field.y);
+    const strands = base ? float(1) : strandCoverage(n, h, P.density, field.y, warpV);
     const cov = strands.mul(bank);
     If(cov.lessThan(0.02), () => { Discard(); });
     return vec4(shaded, cov);
   })();
   // wrap lighting + translucidez lima en las puntas
-  mat.emissiveNode = furLight(shaded, h);
+  mat.emissiveNode = furLight(shaded, h).add(P.tipColor.mul(gustGlow.mul(0.55)));
 
   return mat;
 }
@@ -238,7 +301,10 @@ export function createFurBlobs(blobs, { layers = 14, heightRel = 0.2, worldDensi
     const p = positionLocal.add(n.mul(hV.mul(heightRel).mul(radius)));
     const out = p.add(windOffset(n, hV, grassParams.wind.mul(0.05).mul(radius)));
     // los arbustos viven en el espacio local del planeta: reaccionan al cursor (se sacuden un poco)
-    return interactive ? out.add(cursorOffset(normalize(positionLocal), hV, float(0.6))) : out;
+    if (!interactive) return out;
+    const dirL = normalize(positionLocal);
+    const wv = waveField(dirL);
+    return out.add(cursorOffset(dirL, hV, float(0.6))).add(wv.off.mul(hV.mul(0.03)));
   })();
 
   const h = varying(hV);
@@ -246,7 +312,7 @@ export function createFurBlobs(blobs, { layers = 14, heightRel = 0.2, worldDensi
   mat.colorNode = Fn(() => {
     const n = normalLocal.normalize();
     const density = max(vData.w.mul(worldDensity), 8.0);
-    const cov = strandCoverage(n, h, density, fract(vData.w.mul(173.0)).mul(0.5).add(0.25));
+    const cov = strandCoverage(n, h, density, fract(vData.w.mul(173.0)).mul(0.5).add(0.25), vec2(0));
     If(cov.lessThan(0.02), () => { Discard(); });
     const hueVar = n.y.mul(0.5).add(0.5);
     const tipC = mix(tint, tint.mul(vec3(1.1, 1.05, 0.6)), hueVar.mul(0.5)).mul(vData.xyz);
